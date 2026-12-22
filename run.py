@@ -83,12 +83,8 @@ from tree_sitter_language_pack import get_parser
 LEVELS = [f"L{i}" for i in range(1, 7)]
 SUPPORTED_DATASETS = ["conplag1", "conplag2", "irplag", "progpedia19"]
 LEVEL_TO_INT = {level: i for i, level in enumerate(LEVELS, start=1)}
-RUBY_MODE_AUTO_AND_STRING = "auto_and_string"
 RUBY_MODE_STRING_ONLY = "string_only"
-RUBY_AUTO_METRIC_COL = "metric_ruby_auto"
 RUBY_STRING_METRIC_COL = "metric_ruby_string"
-RUBY_AUTO_MODE_COL = "metric_ruby_auto_mode"
-RUBY_LEGACY_METRIC_COL = "metric_ruby"
 CODEBLEU_COMPONENT_COLS = [
     "metric_codebleu_ngram",
     "metric_codebleu_weighted_ngram",
@@ -102,7 +98,6 @@ CODE_FOCUSED_METRIC_COLS = [
     "metric_codebleu_syntax",
     "metric_codebleu_dataflow",
     "metric_crystalbleu",
-    RUBY_AUTO_METRIC_COL,
     RUBY_STRING_METRIC_COL,
     "metric_codebertscore",
     "metric_tsed",
@@ -118,7 +113,6 @@ NLG_METRIC_COLS = [
 FUSION_CODE_METRIC_CANDIDATES = [
     "metric_codebleu",
     "metric_crystalbleu",
-    RUBY_AUTO_METRIC_COL,
     RUBY_STRING_METRIC_COL,
     "metric_codebertscore",
     "metric_tsed",
@@ -216,21 +210,11 @@ class CodeBERTScoreRuntime:
     n_scored_pairs: int
 
 
-@dataclass
-class RubyRuntime:
-    auto_requested: bool
-    auto_backend_available: bool
-    auto_backend_reason: str
-    auto_context_ready: bool
-    auto_mode_counts: dict[str, int]
-
-
 DISPLAY_METRIC_NAMES = {
     "metric_fusion_top3": "Fusion-top3",
     "metric_cem_fusion": "CEM-Fusion",
     "metric_codebleu": "CodeBLEU",
     "metric_crystalbleu": "CrystalBLEU",
-    RUBY_AUTO_METRIC_COL: "RUBY-auto",
     RUBY_STRING_METRIC_COL: "RUBY",
     "metric_tsed": "TSED",
     "metric_codebertscore": "CodeBERTScore",
@@ -1861,8 +1845,7 @@ def compute_chrf_metric(code_1: str, code_2: str) -> float:
 
 
 def compute_ruby_string_metric(_code_1: str, _code_2: str) -> float:
-    # Reproduce RUBY string mode (used when graph/tree parsing is unavailable).
-    # On Java datasets this matches practical behavior of codegen-metrics RUBY.
+    # RUBY string scoring uses normalized edit distance between token sequences.
     t1 = tokenize_tranx_like(_code_1)
     t2 = tokenize_tranx_like(_code_2)
     if not t1 and not t2:
@@ -2103,21 +2086,16 @@ def compute_pair_metrics(
     codebertscore_device: str,
     codebertscore_fail_fast: bool,
     codebertscore_max_length: int,
-    ruby_mode: str = RUBY_MODE_AUTO_AND_STRING,
     codebleu_missing_component_policy: str = "renormalize_available",
     external_code_left: list[str] | None = None,
     external_code_right: list[str] | None = None,
-) -> tuple[pd.DataFrame, CodeBERTScoreRuntime, RubyRuntime]:
+) -> tuple[pd.DataFrame, CodeBERTScoreRuntime]:
     global CODEBERTSCORE_PERSISTENT_CACHE_DIRTY
     global CODEBERTSCORE_PERSISTENT_CACHE_HITS
     global CODEBERTSCORE_PERSISTENT_CACHE_MISSES
     configure_codebleu_runtime(codebleu_missing_component_policy)
     out = data.copy()
-    ruby_mode_normalized = str(ruby_mode).strip().lower()
-    ruby_auto_enabled = (not bool(codebleu_only)) and (ruby_mode_normalized != RUBY_MODE_STRING_ONLY)
     metric_banner = ["CodeBLEU", "CrystalBLEU", "RUBY"]
-    if ruby_auto_enabled:
-        metric_banner.insert(2, "RUBY(auto)")
     if include_nlg_metrics and not codebleu_only:
         metric_banner.extend(["BLEU", "METEOR", "ROUGE", "CHRF"])
     if codebleu_only:
@@ -2138,17 +2116,6 @@ def compute_pair_metrics(
         status="excluded",
         error=None,
         n_scored_pairs=0,
-    )
-    ruby_runtime = RubyRuntime(
-        auto_requested=bool(ruby_auto_enabled),
-        auto_backend_available=False,
-        auto_backend_reason=(
-            "RUBY-auto uses the built-in string scorer."
-            if ruby_auto_enabled
-            else "RUBY auto disabled by configuration."
-        ),
-        auto_context_ready=False,
-        auto_mode_counts={},
     )
     ignoring = top_ngrams(pd.concat([out["code_1"], out["code_2"]], ignore_index=True), n=3, k=500)
 
@@ -2232,12 +2199,6 @@ def compute_pair_metrics(
         out[RUBY_STRING_METRIC_COL] = [
             compute_ruby_string_metric(a, b) for a, b in zip(out["code_1"], out["code_2"], strict=False)
         ]
-        if ruby_auto_enabled:
-            out[RUBY_AUTO_METRIC_COL] = out[RUBY_STRING_METRIC_COL]
-            out[RUBY_AUTO_MODE_COL] = "string"
-            out[RUBY_LEGACY_METRIC_COL] = out[RUBY_STRING_METRIC_COL]
-            if len(out):
-                ruby_runtime.auto_mode_counts = {"string": len(out)}
     ext_left = external_code_left if external_code_left is not None else out["code_1"].tolist()
     ext_right = external_code_right if external_code_right is not None else out["code_2"].tolist()
     if len(ext_left) != len(out) or len(ext_right) != len(out):
@@ -2358,7 +2319,7 @@ def compute_pair_metrics(
     else:
         out["metric_codebertscore"] = np.nan
         codebertscore_runtime.status = "excluded"
-    return out, codebertscore_runtime, ruby_runtime
+    return out, codebertscore_runtime
 
 
 def compute_pair_metrics_legacy(
@@ -2927,13 +2888,11 @@ def write_run_metadata(
     strip_line_right_ws: bool,
     collapse_blank_lines: bool,
     bootstrap_samples: int,
-    ruby_mode: str,
     metric_names: list[str],
     fusion_top3_metrics: list[str],
     fusion_min_valid_components: int,
     codebleu_missing_component_policy: str,
     codebleu_component_stats: dict[str, object],
-    ruby_runtime: RubyRuntime,
 ) -> None:
     safe_codebleu_component_stats: dict[str, object] = {}
     for key, value in (codebleu_component_stats or {}).items():
@@ -2954,24 +2913,8 @@ def write_run_metadata(
         f"Dolos version: {external_runners.dolos_version}",
         f"JPlag availability: {external_runners.jplag_runner is not None} ({external_runners.jplag_reason})",
         f"JPlag version: {external_runners.jplag_version}",
+        "RUBY uses token-level normalized Levenshtein (tranx tokenizer) for deterministic compatibility.",
     ]
-    if str(ruby_mode) == RUBY_MODE_STRING_ONLY:
-        notes.append("RUBY uses token-level normalized Levenshtein (tranx tokenizer) for deterministic compatibility.")
-        notes.append("RUBY auto backend was disabled for this run.")
-    else:
-        notes.append("RUBY-string uses token-level normalized Levenshtein (tranx tokenizer) for deterministic compatibility.")
-        notes.append("RUBY-auto reports the same score as RUBY-string on this branch.")
-        notes.append(
-            f"RUBY-auto backend availability: {bool(ruby_runtime.auto_backend_available)} "
-            f"({ruby_runtime.auto_backend_reason})"
-        )
-    if ruby_runtime.auto_requested:
-        notes.append(f"RUBY-auto context prepared: {bool(ruby_runtime.auto_context_ready)}.")
-        if ruby_runtime.auto_mode_counts:
-            mode_text = ", ".join(
-                f"{k}={int(v)}" for k, v in sorted(ruby_runtime.auto_mode_counts.items())
-            )
-            notes.append(f"RUBY-auto mode usage counts: {mode_text}.")
     if tsed_cache_stats.get("path") is not None:
         notes.append(
             "TSED persistent cache: "
@@ -3099,26 +3042,16 @@ def write_run_metadata(
         "codebleu_component_stats_all": safe_codebleu_component_stats,
         "codebleu_failure_reason": CODEBLEU_FAILURE_REASON,
         "codebleu_dataflow_failure_reason": CODEBLEU_DATAFLOW_FAILURE_REASON,
-        "ruby_mode": str(ruby_mode),
+        "ruby_mode": RUBY_MODE_STRING_ONLY,
         "ruby_metric_column": RUBY_STRING_METRIC_COL,
         "ruby_display_name": display_metric_name(RUBY_STRING_METRIC_COL),
         "notes": notes,
-    }
-    if ruby_runtime.auto_requested:
-        payload["ruby_runtime"] = {
-            "mode": RUBY_MODE_AUTO_AND_STRING,
-            "auto_requested": bool(ruby_runtime.auto_requested),
-            "auto_backend_available": bool(ruby_runtime.auto_backend_available),
-            "auto_backend_reason": str(ruby_runtime.auto_backend_reason),
-            "auto_context_ready": bool(ruby_runtime.auto_context_ready),
-            "auto_mode_counts": {str(k): int(v) for k, v in ruby_runtime.auto_mode_counts.items()},
-        }
-    else:
-        payload["ruby_runtime"] = {
+        "ruby_runtime": {
             "mode": RUBY_MODE_STRING_ONLY,
             "metric_column": RUBY_STRING_METRIC_COL,
             "display_name": display_metric_name(RUBY_STRING_METRIC_COL),
-        }
+        },
+    }
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
@@ -3147,8 +3080,6 @@ def select_fusion_top3_metrics(overall_metrics: pd.DataFrame, frame: pd.DataFram
     if overall_metrics.empty:
         return []
     candidates = [m for m in FUSION_CODE_METRIC_CANDIDATES if m in frame.columns and frame[m].notna().any()]
-    if RUBY_AUTO_METRIC_COL in candidates and RUBY_STRING_METRIC_COL in candidates:
-        candidates = [m for m in candidates if m != RUBY_STRING_METRIC_COL]
     if not candidates:
         return []
     pooled = overall_metrics[(overall_metrics["dataset"] == "all") & (overall_metrics["metric"].isin(candidates))]
@@ -3186,7 +3117,6 @@ def run_pipeline(
     codebertscore_device: str,
     codebertscore_fail_fast: bool,
     codebertscore_max_length: int,
-    ruby_mode: str,
     codebleu_missing_component_policy: str,
     preprocess_enabled: bool,
     preprocess_mode: str,
@@ -3277,7 +3207,7 @@ def run_pipeline(
     print(f"CodeBLEU missing-component policy: {codebleu_missing_component_policy}")
 
     print("Computing plagiarism metrics...")
-    scored, codebertscore_runtime, ruby_runtime = compute_pair_metrics(
+    scored, codebertscore_runtime = compute_pair_metrics(
         scored_levels,
         include_tsed=effective_include_tsed,
         include_codebertscore=effective_include_codebertscore,
@@ -3291,7 +3221,6 @@ def run_pipeline(
         codebertscore_device=codebertscore_device,
         codebertscore_fail_fast=bool(codebertscore_fail_fast),
         codebertscore_max_length=codebertscore_max_length,
-        ruby_mode=str(ruby_mode),
         codebleu_missing_component_policy=codebleu_missing_component_policy,
         external_code_left=raw_external["code_1"].astype(str).tolist(),
         external_code_right=raw_external["code_2"].astype(str).tolist(),
@@ -3389,22 +3318,6 @@ def run_pipeline(
         tables_dir / "codebleu_components_level_trend_stats.csv",
         index=False,
     )
-    if str(ruby_mode) != RUBY_MODE_STRING_ONLY and RUBY_AUTO_MODE_COL in main_scored.columns:
-        ruby_mode_counts = (
-            main_scored[RUBY_AUTO_MODE_COL].fillna("missing").astype(str).value_counts(dropna=False).to_dict()
-        )
-        ruby_mode_rows = [
-            {
-                "mode": str(mode),
-                "count": int(count),
-                "pct_rows": float(count / max(len(main_scored), 1)),
-            }
-            for mode, count in sorted(ruby_mode_counts.items(), key=lambda x: x[0])
-        ]
-        pd.DataFrame(ruby_mode_rows, columns=["mode", "count", "pct_rows"]).to_csv(
-            tables_dir / "ruby_auto_mode_usage.csv",
-            index=False,
-        )
     humanize_metric_fields(
         pd.DataFrame(
         {
@@ -3454,7 +3367,6 @@ def run_pipeline(
         strip_line_right_ws=strip_line_right_ws,
         collapse_blank_lines=collapse_blank_lines,
         bootstrap_samples=bootstrap_samples,
-        ruby_mode=str(ruby_mode),
         metric_names=metric_names,
         fusion_top3_metrics=fusion_top3_metrics,
         fusion_min_valid_components=int(FUSION_MIN_VALID_COMPONENTS),
@@ -3467,7 +3379,6 @@ def run_pipeline(
             and (codebleu_component_summary["dataset"] == "all").any()
             else {}
         ),
-        ruby_runtime=ruby_runtime,
     )
     if effective_include_tsed:
         print(
@@ -3591,10 +3502,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--ruby-mode",
-        type=str,
-        default=RUBY_MODE_STRING_ONLY,
-        choices=[RUBY_MODE_AUTO_AND_STRING, RUBY_MODE_STRING_ONLY],
-        help="Use the built-in string scorer. auto_and_string also writes compatibility columns for RUBY-auto.",
+        choices=[RUBY_MODE_STRING_ONLY],
+        help="This branch uses the built-in string scorer by default.",
     )
     parser.add_argument(
         "--codebleu-missing-component-policy",
@@ -3662,7 +3571,6 @@ def main() -> None:
         codebertscore_device=str(args.codebertscore_device),
         codebertscore_fail_fast=bool(args.codebertscore_fail_fast),
         codebertscore_max_length=max(0, int(args.codebertscore_max_length)),
-        ruby_mode=str(args.ruby_mode),
         codebleu_missing_component_policy=str(args.codebleu_missing_component_policy),
         codebertscore_cache_path=args.codebertscore_cache_path,
         codebertscore_cache_readonly=bool(args.codebertscore_cache_readonly),
