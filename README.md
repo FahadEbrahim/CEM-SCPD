@@ -25,6 +25,8 @@ python evaluate.py
 
 The scorer uses string RUBY and CodeBERTScore with 12 layers and a 512-token limit. Set `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` to use cached weights. [CodeBERT revision](https://huggingface.co/microsoft/codebert-base/tree/3b0952feddeffad0063f274080e3c23d75e7eb39)
 
+This branch uses the built-in string RUBY scorer without loading Matheel. If you pass `--ruby-mode auto_and_string`, the `metric_ruby_auto` column reports the same scores as `metric_ruby_string`.
+
 The optional analysis commands compute bootstrap intervals and plot the generated curves.
 
 ```sh

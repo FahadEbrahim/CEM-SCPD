@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import hashlib
-import importlib.util
 import json
 import math
 import os
@@ -80,48 +79,6 @@ from sklearn.metrics import (
     roc_curve,
 )
 from tree_sitter_language_pack import get_parser
-
-MATHEEL_IMPORT_ERROR: str | None = None
-_matheel_code_metrics_mod = None
-try:
-    import matheel.code_metrics as _matheel_code_metrics_mod
-except Exception as exc:  # pragma: no cover - optional dependency
-    MATHEEL_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
-    env_candidate = os.environ.get("MATHEEL_CODE_METRICS_PATH")
-    candidate_paths = [
-        Path(env_candidate) if env_candidate else None,
-        PACKAGE_ROOT / "vendor" / "matheel" / "matheel" / "code_metrics.py",
-        PACKAGE_ROOT.parent / "external_repos" / "matheel" / "matheel" / "code_metrics.py",
-    ]
-    for candidate in candidate_paths:
-        if candidate is None or not candidate.exists():
-            continue
-        try:
-            spec = importlib.util.spec_from_file_location("matheel_code_metrics_local", candidate)
-            if spec is None or spec.loader is None:
-                continue
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            _matheel_code_metrics_mod = module
-            MATHEEL_IMPORT_ERROR = None
-            break
-        except Exception as local_exc:  # pragma: no cover - optional dependency
-            MATHEEL_IMPORT_ERROR = f"{type(local_exc).__name__}: {local_exc}"
-
-matheel_prepare_ruby_context = getattr(_matheel_code_metrics_mod, "prepare_ruby_context", None)
-matheel_score_code_metric_pair = getattr(_matheel_code_metrics_mod, "score_code_metric_pair", None)
-matheel_ruby_graph_similarity = getattr(_matheel_code_metrics_mod, "_ruby_graph_similarity", None)
-matheel_ruby_string_similarity_from_tokens = getattr(
-    _matheel_code_metrics_mod,
-    "_ruby_string_similarity_from_tokens",
-    None,
-)
-matheel_ruby_tree_similarity = getattr(_matheel_code_metrics_mod, "_ruby_tree_similarity", None)
-matheel_tokenize_for_ruby = getattr(_matheel_code_metrics_mod, "_tokenize_for_ruby", None)
-matheel_tsed_get_tree = getattr(_matheel_code_metrics_mod, "_tsed_get_tree", None)
-matheel_normalize_code_language = getattr(_matheel_code_metrics_mod, "normalize_code_language", None)
-matheel_func_timeout = getattr(_matheel_code_metrics_mod, "func_timeout", None)
-
 
 LEVELS = [f"L{i}" for i in range(1, 7)]
 SUPPORTED_DATASETS = ["conplag1", "conplag2", "irplag", "progpedia19"]
@@ -341,23 +298,7 @@ class NoWordNet:
 
 NO_WORDNET = NoWordNet()
 CHRF_SCORER = CHRF()
-OPTIONAL_RUBY_AVAILABLE = matheel_score_code_metric_pair is not None
-MATHEEL_GRAPH_STAGE_ENABLED = bool(matheel_func_timeout is not None)
 OPTIONAL_CODESCORE_AVAILABLE = False
-if OPTIONAL_RUBY_AVAILABLE:
-    if MATHEEL_GRAPH_STAGE_ENABLED:
-        OPTIONAL_RUBY_REASON = "matheel RUBY auto backend available (graph/tree/string)."
-    else:
-        OPTIONAL_RUBY_REASON = (
-            "matheel RUBY backend available, but graph stage disabled (func_timeout missing); "
-            "using tree/string fallback."
-        )
-else:
-    OPTIONAL_RUBY_REASON = (
-        f"matheel RUBY backend unavailable ({MATHEEL_IMPORT_ERROR})."
-        if MATHEEL_IMPORT_ERROR
-        else "matheel RUBY backend unavailable."
-    )
 OPTIONAL_CODESCORE_REASON = "Unavailable in this Python 3.14 environment."
 TSED_TREE_CACHE: dict[str, TSEDNode | None] = {}
 TSED_DISTANCE_CACHE: dict[tuple[object, ...], float] = {}
@@ -1933,165 +1874,6 @@ def compute_ruby_string_metric(_code_1: str, _code_2: str) -> float:
     return float(max(0.0, min(1.0, 1.0 - (dist / denom))))
 
 
-def _clip_similarity(value: float) -> float:
-    try:
-        return float(max(0.0, min(1.0, float(value))))
-    except Exception:
-        return float("nan")
-
-
-def compute_ruby_auto_metric_with_mode(
-    code_1: str,
-    code_2: str,
-    ruby_context: dict[str, object] | None = None,
-    left_index: int | None = None,
-    right_index: int | None = None,
-) -> tuple[float, str]:
-    """Compute RUBY auto score and report which fallback stage was used."""
-    if not OPTIONAL_RUBY_AVAILABLE:
-        return compute_ruby_string_metric(code_1, code_2), "string"
-
-    if (
-        matheel_ruby_graph_similarity is None
-        or matheel_ruby_tree_similarity is None
-        or matheel_ruby_string_similarity_from_tokens is None
-        or matheel_tsed_get_tree is None
-    ):
-        if matheel_score_code_metric_pair is not None:
-            try:
-                score = matheel_score_code_metric_pair(
-                    code_1,
-                    code_2,
-                    metric_name="ruby",
-                    language="java",
-                    ruby_mode="auto",
-                    ruby_tokenizer="tranx",
-                    ruby_denominator="max",
-                    ruby_graph_timeout_seconds=1.0,
-                    ruby_graph_use_edge_cost=True,
-                    ruby_graph_include_leaf_edges=True,
-                    ruby_tree_max_nodes=180,
-                    ruby_tree_max_depth=10,
-                    ruby_tree_max_children=8,
-                )
-                return _clip_similarity(float(score)), "auto_unknown"
-            except Exception:
-                pass
-        return compute_ruby_string_metric(code_1, code_2), "string"
-
-    try:
-        normalized_language = "java"
-        if matheel_normalize_code_language is not None:
-            normalized_language = str(matheel_normalize_code_language("java"))
-
-        if matheel_tokenize_for_ruby is not None:
-            left_tokens = list(matheel_tokenize_for_ruby(code_1, tokenizer="tranx"))
-            right_tokens = list(matheel_tokenize_for_ruby(code_2, tokenizer="tranx"))
-        else:
-            left_tokens = tokenize_tranx_like(code_1)
-            right_tokens = tokenize_tranx_like(code_2)
-
-        left_tree = None
-        right_tree = None
-        if ruby_context is not None and left_index is not None and right_index is not None:
-            token_source = ruby_context.get("tranx_tokens_by_doc", [])
-            if isinstance(token_source, list):
-                if 0 <= int(left_index) < len(token_source):
-                    left_tokens = list(token_source[int(left_index)] or [])
-                if 0 <= int(right_index) < len(token_source):
-                    right_tokens = list(token_source[int(right_index)] or [])
-            trees = ruby_context.get("trees", [])
-            if isinstance(trees, list):
-                if 0 <= int(left_index) < len(trees):
-                    left_tree = trees[int(left_index)]
-                if 0 <= int(right_index) < len(trees):
-                    right_tree = trees[int(right_index)]
-
-        if left_tree is None or right_tree is None:
-            left_tree = matheel_tsed_get_tree(
-                normalized_language,
-                code_1,
-                max_nodes=180,
-                max_depth=10,
-                max_children=8,
-            )
-            right_tree = matheel_tsed_get_tree(
-                normalized_language,
-                code_2,
-                max_nodes=180,
-                max_depth=10,
-                max_children=8,
-            )
-
-        graph_score = None
-        if MATHEEL_GRAPH_STAGE_ENABLED:
-            graph_score = matheel_ruby_graph_similarity(
-                left_tree,
-                right_tree,
-                timeout_seconds=1.0,
-                use_edge_cost=True,
-                include_leaf_edges=True,
-            )
-            if graph_score is not None:
-                return _clip_similarity(float(graph_score)), "graph"
-
-        tree_score = matheel_ruby_tree_similarity(left_tree, right_tree)
-        if tree_score is not None:
-            return _clip_similarity(float(tree_score)), "tree"
-
-        string_score = matheel_ruby_string_similarity_from_tokens(
-            left_tokens,
-            right_tokens,
-            denominator="max",
-        )
-        return _clip_similarity(float(string_score)), "string"
-    except Exception:
-        return compute_ruby_string_metric(code_1, code_2), "string"
-
-
-def compute_ruby_auto_series(
-    code_left: list[str],
-    code_right: list[str],
-) -> tuple[list[float], list[str], bool, dict[str, int]]:
-    total = min(len(code_left), len(code_right))
-    scores: list[float] = []
-    modes: list[str] = []
-    mode_counter: Counter[str] = Counter()
-
-    ruby_context: dict[str, object] | None = None
-    context_ready = False
-    if OPTIONAL_RUBY_AVAILABLE and matheel_prepare_ruby_context is not None:
-        try:
-            all_codes = [str(x or "") for x in code_left] + [str(x or "") for x in code_right]
-            ruby_context = matheel_prepare_ruby_context(
-                all_codes,
-                language="java",
-                max_order=4,
-                tokenizer="tranx",
-                tree_max_nodes=180,
-                tree_max_depth=10,
-                tree_max_children=8,
-                graph_include_leaf_edges=True,
-            )
-            context_ready = ruby_context is not None
-        except Exception:
-            ruby_context = None
-            context_ready = False
-    right_offset = len(code_left)
-    for idx in range(total):
-        score, mode = compute_ruby_auto_metric_with_mode(
-            str(code_left[idx] or ""),
-            str(code_right[idx] or ""),
-            ruby_context=ruby_context,
-            left_index=idx if context_ready else None,
-            right_index=(right_offset + idx) if context_ready else None,
-        )
-        scores.append(float(score))
-        modes.append(str(mode))
-        mode_counter[str(mode)] += 1
-    return scores, modes, context_ready, {k: int(v) for k, v in mode_counter.items()}
-
-
 def compute_ruby_metric(_code_1: str, _code_2: str) -> float:
     # Backward-compatible alias kept for scripts that still expect metric_ruby.
     return compute_ruby_string_metric(_code_1, _code_2)
@@ -2359,9 +2141,11 @@ def compute_pair_metrics(
     )
     ruby_runtime = RubyRuntime(
         auto_requested=bool(ruby_auto_enabled),
-        auto_backend_available=bool(OPTIONAL_RUBY_AVAILABLE) if ruby_auto_enabled else False,
+        auto_backend_available=False,
         auto_backend_reason=(
-            str(OPTIONAL_RUBY_REASON) if ruby_auto_enabled else "RUBY auto disabled by configuration."
+            "RUBY-auto uses the built-in string scorer."
+            if ruby_auto_enabled
+            else "RUBY auto disabled by configuration."
         ),
         auto_context_ready=False,
         auto_mode_counts={},
@@ -2449,15 +2233,11 @@ def compute_pair_metrics(
             compute_ruby_string_metric(a, b) for a, b in zip(out["code_1"], out["code_2"], strict=False)
         ]
         if ruby_auto_enabled:
-            ruby_auto_scores, ruby_auto_modes, ruby_context_ready, ruby_mode_counts = compute_ruby_auto_series(
-                out["code_1"].astype(str).tolist(),
-                out["code_2"].astype(str).tolist(),
-            )
-            out[RUBY_AUTO_METRIC_COL] = ruby_auto_scores
-            out[RUBY_AUTO_MODE_COL] = ruby_auto_modes
+            out[RUBY_AUTO_METRIC_COL] = out[RUBY_STRING_METRIC_COL]
+            out[RUBY_AUTO_MODE_COL] = "string"
             out[RUBY_LEGACY_METRIC_COL] = out[RUBY_STRING_METRIC_COL]
-            ruby_runtime.auto_context_ready = bool(ruby_context_ready)
-            ruby_runtime.auto_mode_counts = {str(k): int(v) for k, v in ruby_mode_counts.items()}
+            if len(out):
+                ruby_runtime.auto_mode_counts = {"string": len(out)}
     ext_left = external_code_left if external_code_left is not None else out["code_1"].tolist()
     ext_right = external_code_right if external_code_right is not None else out["code_2"].tolist()
     if len(ext_left) != len(out) or len(ext_right) != len(out):
@@ -3180,7 +2960,7 @@ def write_run_metadata(
         notes.append("RUBY auto backend was disabled for this run.")
     else:
         notes.append("RUBY-string uses token-level normalized Levenshtein (tranx tokenizer) for deterministic compatibility.")
-        notes.append("RUBY-auto uses the staged backend graph -> tree -> string on Java code.")
+        notes.append("RUBY-auto reports the same score as RUBY-string on this branch.")
         notes.append(
             f"RUBY-auto backend availability: {bool(ruby_runtime.auto_backend_available)} "
             f"({ruby_runtime.auto_backend_reason})"
@@ -3814,7 +3594,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=RUBY_MODE_STRING_ONLY,
         choices=[RUBY_MODE_AUTO_AND_STRING, RUBY_MODE_STRING_ONLY],
-        help="Whether to compute RUBY-auto alongside RUBY or keep only the deterministic RUBY string metric.",
+        help="Use the built-in string scorer. auto_and_string also writes compatibility columns for RUBY-auto.",
     )
     parser.add_argument(
         "--codebleu-missing-component-policy",
