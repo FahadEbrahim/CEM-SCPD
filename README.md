@@ -2,6 +2,8 @@
 
 Fahad Ebrahim and Mike Joy, LEARNER 2026. [Paper](https://arxiv.org/abs/2604.25778v1)
 
+The default `string_only` mode works without Matheel. Use the [`no-matheel` branch](https://github.com/FahadEbrahim/CEM-SCPD/tree/no-matheel) for a version that always uses the built-in string RUBY scorer.
+
 ## Setup
 
 Use Python 3.12 on Linux, Java 21 with JPlag 5.0.0, and Node 20 with Dolos 2.7.1. The scorer reads the bundled April reannotations in `dataset/`. Pass `--dataset-root PATH` to use another copy. Install CodeBLEU separately to retain the Tree-sitter version used by the scorer. [Dataset and attribution](dataset/README.md) · [JPlag 5.0.0](https://github.com/jplag/JPlag/releases/tag/v5.0.0) · [Dolos](https://dolos.ugent.be/)
